@@ -7,24 +7,24 @@ SVT-AV1-Essential sports *excellent* quality consistency, but Auto-Boost-Essenti
 
 **Here is how it works:** the script runs a first encoder fast-pass, finds scenes based on the introduced keyframes, calculate metrics scores, automatically adjusts the CRF of scenes in order to increase quality consistency and then runs a final-pass with these adjustements.  
 
-The quality metrics at play this time again are **SSIMULACRA2** and **XPSNR**.
+The quality metric at play is **XPSNR** (via multi-threaded `vs-zip`), delivering consistency on par with other amazing metrics like SSIMULACRA2 but at much higher speed.
 
 ### Dependencies
 
-Before using Auto-Boost-Essential, you will need to install the following dependencies:
-- [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/releases) (a build with quarter-step CRF is mandatory with Auto-Boost-Essential v2.0+)
-- Python 3.12.x or newer
-- [Vship](https://codeberg.org/Line-fr/Vship/releases) (AMD/Nvidia GPU) and/or [vs-zip](https://github.com/dnjulek/vapoursynth-zip/releases/) (CPU)
-- [Vapoursynth](https://github.com/vapoursynth/vapoursynth/releases) and vstools, part of [vsjetpack](https://pypi.org/project/vsjetpack/)
-- [FFMS2](https://github.com/FFMS/ffms2/releases)
+Before using Auto-Boost-Essential, you will need:
+- [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/releases) (a build with FFMS2 input and quarter-step CRF support, placed in your PATH or the script's directory)
+- Python 3.13 or newer
+- [VapourSynth](https://pypi.org/project/VapourSynth/), [vsjetpack](https://pypi.org/project/vsjetpack/) (includes `vs-zip`), and `vapoursynth-ffms2`, all installable directly via `pip`:
+  ```bash
+  pip install vsjetpack vapoursynth-ffms2 --extra-index-url https://jaded-encoding-thaumaturgy.github.io/vs-wheels/simple
+  ```
 
-Lost users can refer to this [Vapoursynth install guide](https://jaded-encoding-thaumaturgy.github.io/JET-guide/master/basics/installation/) (up until "Installing the JET Packages"). If you are still lost, join the Discord server linked below and ask for help!
+Alternatively, if you use [uv](https://docs.astral.sh/uv/), running `uv run Auto-Boost-Essential.py -i "my_video_file.mp4"` automatically creates an isolated environment with all Python and VapourSynth dependencies!
 
-Arch users can run this single command to install everything:
+Arch users can still install via AUR if preferred:
 ```bash
-yay -S svt-av1-essential-git vapoursynth-plugin-vsjetpack vapoursynth-plugin-vship-cuda-git vapoursynth-plugin-vszip-git ffms2
+yay -S svt-av1-essential-git vapoursynth-plugin-vsjetpack vapoursynth-plugin-vszip-git ffms2
 ```
-*Radeon users can simply replace `vapoursynth-plugin-vship-cuda-git` with `vapoursynth-plugin-vship-amd-git `.*
 
 ### Usage
 
@@ -43,20 +43,20 @@ Even though the above command is sufficient to run the script, one may use addit
 | `--no-boosting` | Runs the script without boosting (final encode only) [*Default: not active*] |
 | `--resume` | Resume the process from the last (un)completed stage [*Default: not active*] |
 | `--stage` | Select stage: 1 = fast encode, 2 = calculate metrics, 3 = generate zones, 4 = final encode [*Default: all*] |
-| `--ssimu2` | Select the SSIMULACRA2 metric model: vs-zip (CPU), Vship (GPU) or auto [*Default: XPSNR metric*] |
-| `--fast-speed` | Fast encode speed (Allowed: medium, fast, faster) [*Default: faster*] |
+| `--fast-speed` | Fast encode speed (Allowed: medium, fast, faster) [*Default: preset 10*] |
 | `--final-speed` | Final encode speed (Allowed: slower, slow, medium, fast, faster) [*Default: slow*] |
-| `--quality` | Base encoder --quality (Allowed: low, medium, high) [*Default: medium*] |
+| `--quality` | Base encoder --quality (Allowed: lower, low, medium, high, higher) [*Default: medium*] |
 | `--aggressive` | More aggressive boosting [*Default: not active*] |
 | `--unshackle` | Less restrictive boosting [*Default: not active*] |
 | `--fast-params` | Custom fast encoding parameters |
 | `--final-params` | Custom final encoding parameters |
+| `--auto-fgs` | Enable SVT-AV1-Essential's automatic film grain synthesis [*Default: not active*] |
 
 Yes, the script is even capable of resuming unfinished encodes like Av1an, and can also be run with boosting disabled if all you care is the convenience of a SVT-AV1-Essential wrapper.
 
 ### Known-issue
 
-The encoding process can hang in the last dozen of frames for certain sources. It can be caused by some specific combination of parameters or by the input file being malformed.  
+The encoding process can hang in the last dozen of frames for certain malformed sources.  
 The recommended procedure as of now is: to first backup the ivf file, and to then try to resume with a limited set of parameters. When the issue is caused by the source being malformed, it is possible the encode is complete but the process isn't, in which case simply interrupt the process by hand and manually copy the ivf file wherever you want.  
 Proper workarounds are actively being researched.
 
@@ -68,9 +68,7 @@ Code refactors for clean-up and fixes are also appreciated!
 
 ### Future
 
-Apart from said boosting logic refactor, the following features are being considered:
-- Re-introducing metrics skipping for greater speeds
-- ~~Comparing SSIMULACRA2 to XPSNR (because vs-zip's implementation is crazy fast and universal anyway due to running on CPU)~~
+The following features are being considered:
 - More robust error handling
 - Making the CLI better looking
 
@@ -78,12 +76,11 @@ Apart from said boosting logic refactor, the following features are being consid
 
 |                    Metrics                    |                    Speed                    |
 |-----------------------------------------------|---------------------------------------------|
-| ![Metrics](https://i.kek.sh/2Ulmd7e7zIJ.webp) | ![Speed](https://i.kek.sh/0fehFRVGuhT.webp) |
-| ![Metrics](https://i.kek.sh/WckNMr7IzRa.webp) | ![Speed](https://i.kek.sh/NHYJEEeJrhB.webp) |  
+| ![Metrics](benchmarks/food_soul_metrics.webp) |  ![Speed](benchmarks/food_soul_speed.webp)  |
 
 *Speed may vary depending on your hardware configuration and source resolution.*
 
-The above results are not even best-case scenarios. The selected samples are very complex. More gains are expected on your average clip, granted it contains more than one scene at a minimum!
+The above result is not necessarily best-case scenario. The selected sample contains grainless and grain-heavy scenes. Different (better?) gains are expected on your average clip, granted it contains more than one scene at a minimum!
 
 
 *Join us over at [AV1 weeb edition](https://discord.gg/83dRFDFDp7)!*

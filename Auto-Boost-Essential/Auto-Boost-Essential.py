@@ -1,19 +1,21 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.13"
 # dependencies = [
 #   "vsjetpack",
+#   "vapoursynth-ffms2",
 #   "rich",
 # ]
+# [[tool.uv.index]]
+# url = "https://jaded-encoding-thaumaturgy.github.io/vs-wheels/simple"
 # ///
 
 # Requires manually installing:
-# SVT-AV1-Essential: https://github.com/nekotrix/SVT-AV1-Essential/discussions/12
-# in your system PATH or the script's directory, and:
-# Vship (GPU):       https://codeberg.org/Line-fr/Vship/releases
-# or vs-zip (CPU):   https://github.com/dnjulek/vapoursynth-zip/releases/
-# and FFMS2:         https://github.com/FFMS/ffms2/releases
-# in the VapourSynth plugin directory
+# SVT-AV1-Essential (with FFMS2 & quarter-step CRF support):
+#   https://github.com/nekotrix/SVT-AV1-Essential/releases
+#   placed in your system PATH, current directory, or the script's directory.
+# Python dependencies (`vsjetpack`, `vapoursynth`, `vapoursynth-vszip`, `vapoursynth-ffms2`, `rich`)
+# are installed via pip/uv.
 
 # Auto-Boost-Essential
 # Copyright (c) Trix and contributors
@@ -38,15 +40,16 @@
 # ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER 
 # DEALINGS IN THE SOFTWARE.
 
-from vstools import vs, core, depth, DitherType, clip_async_render
+from vstools import vs, core, clip_async_render
 try:
-    from vstools.functions.progress import get_render_progress, FPSColumn
-except:
-    from vstools.functions.render.progress import get_render_progress, FPSColumn
+    from vstools.functions.render.progress import FPSColumn
+except ImportError:
+    from vstools.functions.progress import FPSColumn
+import vapoursynth as _vs
 from rich.progress import Progress, TextColumn, BarColumn, TimeElapsedColumn, TimeRemainingColumn, SpinnerColumn
 from rich.console import Console
-from statistics import quantiles
-from math import ceil, log10
+from statistics import median
+from math import log10, isinf
 from pathlib import Path
 import subprocess
 import argparse
@@ -59,27 +62,32 @@ import gc
 import os
 import re
 
-ver_str = "v2.0 (Pre-Release)"
+ver_str = "v2.1"
+
+
+def find_svt_binary() -> str:
+    exe = "SvtAv1EncApp.exe" if platform.system() == "Windows" else "SvtAv1EncApp"
+    for folder in (Path(__file__).resolve().parent, Path.cwd()):
+        candidate = folder / exe
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which(exe) or shutil.which("SvtAv1EncApp") or "SvtAv1EncApp"
+
+
+svt_bin = find_svt_binary()
 
 parser = argparse.ArgumentParser()
 parser.add_argument("-s", "--stage", help = "Select stage: 1 = fast encode, 2 = calculate metrics, 3 = generate zones, 4 = final encode | Default: all", default=0)
 parser.add_argument("-i", "--input", required=True, help = "Video input filepath (original source file)")
 parser.add_argument("-t", "--temp", help = "The temporary directory for the script to store files in | Default: video input filename")
-parser.add_argument("--fast-speed", help = "Fast encode speed (Allowed: medium, fast, faster) | Default: faster", default="faster")
+parser.add_argument("--fast-speed", help = "Fast encode speed (Allowed: medium, fast, faster) | Default: preset 10", default=None)
 parser.add_argument("--final-speed", help = "Final encode speed (Allowed: slower, slow, medium, fast, faster) | Default: slow", default="slow")
-parser.add_argument("--quality", help = "Base encoder --quality (Allowed: low, medium, high) | Default: medium", default="medium")
+parser.add_argument("--quality", help = "Base encoder --quality (Allowed: lower, low, medium, high, higher) | Default: medium", default="medium")
 parser.add_argument("-a", "--aggressive", action='store_true', help = "More aggressive boosting | Default: not active")
 parser.add_argument("-u", "--unshackle", action='store_true', help = "Less restrictive boosting | Default: not active")
 parser.add_argument("--fast-params", help="Custom fast encoding parameters")
 parser.add_argument("--final-params", help="Custom final encoding parameters")
-#parser.add_argument("-g", "--grain-format", help = "Select grain format: 1 = SVT-AV1 film-grain, 2 = Photon-noise table | Default: 1", default=1)
-parser.add_argument(
-    '--ssimu2',
-    nargs='?',
-    const='auto',
-    choices=['auto', 'cpu', 'gpu'],
-    help='SSIMU2 mode: auto (default when flag used), cpu (vs-zip), or gpu (Vship)'
-)
+parser.add_argument("-fg", "--auto-fgs", action='store_true', help="Enable SVT-AV1 automatic film grain synthesis | Default: not active")
 parser.add_argument("--verbose", action='store_true', help = "Enable more verbosity | Default: not active")
 parser.add_argument("-r", "--resume", action='store_true', help = "Resume the process from the last (un)completed stage | Default: not active")
 parser.add_argument("-nb", "--no-boosting", action='store_true', help = "Runs the script without boosting (final encode only) | Default: not active")
@@ -92,7 +100,6 @@ stage = int(args.stage)
 src_file = Path(args.input).resolve()
 if platform.system() == 'Windows':
     src_file = type(src_file)(r"\\?" + rf"\{src_file}")
-file_ext = src_file.suffix
 output_dir = src_file.parent
 if args.temp is not None:
     tmp_dir = Path(args.temp).resolve()
@@ -100,12 +107,10 @@ if args.temp is not None:
         tmp_dir = type(tmp_dir)(r"\\?" + rf"\{tmp_dir}")
 else:
     tmp_dir = output_dir / src_file.stem
-vpy_file = tmp_dir / f"{src_file.stem}.vpy"
 cache_file = tmp_dir / f"{src_file.stem}.ffindex"
 fast_output_file = tmp_dir / f"{src_file.stem}_fastpass.ivf"
 tmp_final_output_file = tmp_dir / f"{src_file.stem}.ivf"
 final_output_file = output_dir / f"{src_file.stem}.ivf"
-ssimu2_log_file = tmp_dir / f"{src_file.stem}_ssimu2.log"
 xpsnr_log_file = tmp_dir / f"{src_file.stem}_xpsnr.log"
 zones_file = tmp_dir / f"{src_file.stem}_zones.cfg"
 stage_file = tmp_dir / f"{src_file.stem}_stage.txt"
@@ -117,8 +122,7 @@ aggressive = args.aggressive
 unshackle = args.unshackle
 fast_params = args.fast_params if args.fast_params is not None else ""
 final_params = args.final_params if args.final_params is not None else ""
-#grain_format = args.grain_format # upcoming auto-FGS feature
-ssimu2 = args.ssimu2 if args.ssimu2 is not None else ""
+auto_fgs = args.auto_fgs
 verbose = args.verbose
 resume = args.resume
 no_boosting = args.no_boosting
@@ -131,38 +135,36 @@ if args.debug:
     print(f"System: {platform.platform()}")
 
     # Get current username for censoring
-    env_vars = ['USERNAME', 'USER', 'LOGNAME']
-    for var in env_vars:
+    username = None
+    for var in ['USERNAME', 'USER', 'LOGNAME']:
         username = os.getenv(var)
         if username:
             break
 
+    def censor(text: str) -> str:
+        return text.replace(username, '[USER]') if username else text
+
     print(f"Python Version: {sys.version}")
-
-    python_path = sys.executable
-    censored_python_path = python_path.replace(username, '[USER]')
-    print(f"Python Path: {censored_python_path}")
-
-    current_dir = os.getcwd()
-    censored_dir = current_dir.replace(username, '[USER]')
-    print(f"Current Directory: {censored_dir}")
+    print(f"Python Path: {censor(sys.executable)}")
+    print(f"Current Directory: {censor(os.getcwd())}")
 
     print("=" * 54)
     print("SVT-AV1 VERSION INFORMATION")
     print("=" * 54)
 
+    print(f"Binary: {censor(svt_bin)}")
     try:
-        result = subprocess.run(['SvtAv1EncApp'], capture_output=True, text=True, timeout=5)
-
-        lines = result.stderr.splitlines()
-        info_lines = [line for line in lines if line.startswith('Svt[info]')]
-
-        for line in info_lines[1:4]:
+        result = subprocess.run([svt_bin, "--version"], capture_output=True, text=True, timeout=5)
+        version_text = (result.stdout or result.stderr).strip()
+        if not version_text:
+            result = subprocess.run([svt_bin], capture_output=True, text=True, timeout=5)
+            version_text = (result.stdout or result.stderr).strip()
+        for line in version_text.splitlines():
             print(line)
     except subprocess.TimeoutExpired:
         print("Command timed out")
     except FileNotFoundError:
-        print("ERROR: SvtAv1EncApp not found. Make sure it's in your PATH")
+        print("ERROR: SvtAv1EncApp not found. Make sure it's in your PATH or script directory")
     except PermissionError:
         print("ERROR: Permission denied when trying to execute SvtAv1EncApp")
     except Exception as e:
@@ -174,17 +176,18 @@ if args.debug:
 
     print(f"Auto-Boost-Essential {ver_str}")
     print(f"Vapoursynth Version: {vs.__version__[0]}.{vs.__version__[1]}")
+    if hasattr(_vs, 'get_plugin_dir'):
+        print(f"Plugin Directory: {censor(str(_vs.get_plugin_dir()))}")
+    if hasattr(core, 'ffms2'):
+        print("FFMS2 loaded")
+    else:
+        print("FFMS2 not present")
     if hasattr(core, 'vszip'):
         print(f"Vs-zip Version: {core.vszip.version[0]}.{core.vszip.version[1]}")
     else:
         print("Vs-zip not present")
-    if hasattr(core, 'vship'):
-        print(f"Vship Version: {core.vship.version[0]}.{core.vship.version[1]}")
-    else:
-        print("Vship not present")
 
-    censored_src_file = str(src_file).replace(username, '[USER]')
-    print(f'Source File: "{censored_src_file}"')
+    print(f'Source File: "{censor(str(src_file))}"')
 
     if fast_params:
         print(f'Fast Parameters: "{fast_params}"')
@@ -199,43 +202,44 @@ if not os.path.exists(src_file):
     print("The source input doesn't exist. Double-check the provided path.")
     raise SystemExit(1)
 
-if "--preset" in fast_params.split():
-    index = fast_params.split().index("--preset")
-    fast_speed = int(fast_params.split()[index+1])
-else:
-    if fast_speed not in ["medium", "fast", "faster"]:
-        print("The fast pass speed must be either medium, fast or faster.")
-        raise SystemExit(1)
+fast_tokens = fast_params.split()
+if "--preset" in fast_tokens:
+    index = fast_tokens.index("--preset")
+    fast_speed = int(fast_tokens[index + 1])
+elif fast_speed is not None and fast_speed not in ["medium", "fast", "faster"]:
+    print("The fast pass speed must be either medium, fast or faster.")
+    raise SystemExit(1)
 
-if "--preset" in final_params.split():
-    index = final_params.split().index("--preset")
-    final_speed = int(final_params.split()[index+1])
-else:
-    if final_speed not in ["slower", "slow", "medium", "fast", "faster"]:
-        print("The final pass speed must be either slower, slow, medium, fast or faster.")
-        raise SystemExit(1)
+final_tokens = final_params.split()
+if "--preset" in final_tokens:
+    index = final_tokens.index("--preset")
+    final_speed = int(final_tokens[index + 1])
+elif final_speed not in ["slower", "slow", "medium", "fast", "faster"]:
+    print("The final pass speed must be either slower, slow, medium, fast or faster.")
+    raise SystemExit(1)
 
-if "--crf" in fast_params:
-    index = fast_params.index("--crf")
+if "--crf" in fast_tokens:
     try:
-        quality = float(fast_params[index+6:index+11])
-    except:
-        try:
-            quality = float(fast_params[index+6:index+10])
-        except:
-            try:
-                quality = float(fast_params[index+6:index+8])
-            except:
-                print("CRF must have 0, 1 or 2 decimals.")
-                raise SystemExit(1)
-else:
-    if quality not in ["low", "medium", "high"]:
-        print("The quality preset must be either low, medium or high.")
+        quality = float(fast_tokens[fast_tokens.index("--crf") + 1])
+    except (ValueError, IndexError):
+        print("Invalid --crf value in --fast-params.")
         raise SystemExit(1)
+elif "--crf" in final_tokens:
+    try:
+        quality = float(final_tokens[final_tokens.index("--crf") + 1])
+    except (ValueError, IndexError):
+        print("Invalid --crf value in --final-params.")
+        raise SystemExit(1)
+elif quality not in ["lower", "low", "medium", "high", "higher"]:
+    print("The quality preset must be either lower, low, medium, high or higher.")
+    raise SystemExit(1)
 
 if stage != 0 and resume:
     print("Resume will auto-resume from the last (un)completed stage. You cannot provide both stage and resume.")
     raise SystemExit(1)
+
+if no_boosting:
+    stage = 4
 
 if os.path.exists(tmp_dir):
     if resume and os.path.exists(stage_file): 
@@ -253,30 +257,6 @@ if os.path.exists(tmp_dir):
 
 if not os.path.exists(tmp_dir):
     os.makedirs(tmp_dir)
-
-if not os.path.exists(vpy_file):
-    with open(vpy_file, 'w') as file:          
-        file.write(
-f"""
-from vstools import vs, core, depth, DitherType
-core.max_cache_size = 1024
-src = core.ffms2.Source(source=r"{src_file}", cachefile=r"{cache_file}")
-bit_to_format = {{
-    8: vs.YUV420P8,
-    10: vs.YUV420P10,
-    12: vs.YUV420P12
-}}
-bit_to_dither = {{
-    8: DitherType.NONE,
-    10: DitherType.NONE,
-    12: DitherType.RANDOM
-}}
-fmt = bit_to_format.get(src.format.bits_per_sample, vs.YUV420P16)
-dt = bit_to_dither.get(src.format.bits_per_sample, DitherType.RANDOM)
-src = depth(src.resize.Bilinear(format=fmt), 10, dither_type=dt)
-src.set_output()
-"""
-        )
 
 core.max_cache_size = 1024
 console = Console()
@@ -478,142 +458,134 @@ def get_total_previous_frames(enc_file: Path) -> int:
             total += frame_count
     return total
 
-def get_file_info(vfile: Path, mode: str) -> tuple[list[int], bool, int, int, int, int, int]:
+def parse_ivf_info(ivf_path: Path) -> tuple[list[int], bool, int, int, int, int, int]:
     """
-    Parse a video file for information including keyframes placement.
+    Parse an AV1 IVF bitstream for keyframe indices, resolution, frame count, and framerate.
 
-    :param file: path to file
-    :type file: Path
-    :param mode: informs the function what to do
-    :type mode: str
+    :param ivf_path: path to IVF file
+    :type ivf_path: Path
 
-    :return: list of frame numbers, high resolution switch, frame length, resolution and framerate
+    :return: keyframe indices, high resolution switch, frame count, width, height, fps num, fps den
     :rtype: tuple[list[int], bool, int, int, int, int, int]
     """
-    if mode == "src":
-        kf_file = tmp_dir / "info_src.txt"
-    else:
-        kf_file = tmp_dir / "info.txt"
-
-    if kf_file.exists() and mode == "src" and (stage != 0 or resume):
-        with open(kf_file, "r") as file:
-            print("Loading cached scene information...")
-            lines = file.readlines()
-            return [int(line.strip()) for line in lines[1:-3]], lines[0].strip() == "True", int(lines[-5].strip()) , int(lines[-4].strip()) , int(lines[-3].strip()), int(lines[-2].strip()), int(lines[-1].strip())
-    try:
-        if mode == "src":
-            src = core.ffms2.Source(source=vfile, cachefile=f"{cache_file}")
-        else:
-            src = core.ffms2.Source(source=vfile, cache=False)
-    except:
-        console.print(f"[red]Cannot retrieve file information. Did you run the previous stages?")
+    if not ivf_path.exists():
+        console.print("[red]Cannot find encoded IVF file. Did you run stage 1?")
         raise SystemExit(1)
 
-    nframe = len(src)
-    if mode == "len":
-        return 0, 0, nframe, 0, 0, 0, 0
+    iframe_list: list[int] = []
+    nframe = 0
 
-    fwidth, fheight = src[0].width, src[0].height
+    with open(ivf_path, "rb") as file:
+        header = file.read(32)
+        if len(header) < 32 or header[:4] != b"DKIF":
+            console.print(f"[red]Invalid IVF file: {ivf_path}")
+            raise SystemExit(1)
+
+        fwidth, fheight, ffpsnum, ffpsden = struct.unpack("<HHII", header[12:24])
+
+        while True:
+            frame_header = file.read(12)
+            if len(frame_header) < 12:
+                break
+            size, _ = struct.unpack("<IQ", frame_header)
+            payload = file.read(size)
+            if len(payload) < size:
+                break
+
+            pos = 0
+            is_keyframe = False
+            while pos < size:
+                b0 = payload[pos]
+                pos += 1
+                obu_type = (b0 >> 3) & 0x0F
+                obu_ext = (b0 >> 2) & 0x01
+                obu_has_size = (b0 >> 1) & 0x01
+
+                if obu_ext:
+                    pos += 1
+
+                if obu_has_size:
+                    obu_size = 0
+                    shift = 0
+                    while pos < size:
+                        byte = payload[pos]
+                        pos += 1
+                        obu_size |= (byte & 0x7F) << shift
+                        if not (byte & 0x80):
+                            break
+                        shift += 7
+                else:
+                    obu_size = size - pos
+
+                if obu_type in (3, 6) and obu_size > 0 and pos < size:
+                    first_byte = payload[pos]
+                    show_existing_frame = (first_byte >> 7) & 0x01
+                    if show_existing_frame == 0:
+                        frame_type = (first_byte >> 5) & 0x03
+                        if frame_type == 0:
+                            is_keyframe = True
+
+                pos += obu_size
+
+            if is_keyframe:
+                iframe_list.append(nframe)
+            nframe += 1
+
     hr = fwidth * fheight > 1920 * 1080
-    with open(kf_file, "w") as file:
-        file.write(str(hr)+"\n")
-
-    # they're reversed for some reason
-    ffpsnum = src.get_frame(0).props['_DurationDen']
-    ffpsden = src.get_frame(0).props['_DurationNum']
-
-    iframe_list = []
-
-    with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            "[progress.percentage]{task.percentage:>3.0f}%",
-            FPSColumn(),
-            TimeElapsedColumn(),
-            TimeRemainingColumn(),
-            console=console
-        ) as progress:
-
-        task = progress.add_task("[green]Finding scenes          " if ssimu2 == "" else "[green]Finding scenes                ", total=nframe)
-
-        def progress_func(n: int, num_frames: int) -> None:
-            progress.update(task, completed=n)
-
-        def get_props(n: int, f: vs.VideoFrame) -> None:
-            if f.props.get('_PictType') == 'I':
-                iframe_list.append(n)
-
-        clip_async_render(
-            src, 
-            outfile=None, 
-            progress=progress_func,
-            callback=get_props
-        )
-
-        progress.update(task, description="[cyan]Found scenes            " if ssimu2 == "" else "[cyan]Found scenes                  ", completed=nframe)
-
-    if 'src' in locals():
-        del src
-        gc.collect()
-
-    with open(kf_file, "a") as file:
-        file.write("\n".join(map(str, iframe_list)))
-
     if verbose:
         print("I-Frames:", iframe_list)
         console.print("Total I-Frames:", len(iframe_list))
 
-    with open(kf_file, "a") as file:
-        file.write(f"\n{nframe}\n{fwidth}\n{fheight}\n{ffpsnum}\n{ffpsden}")
-
     return iframe_list, hr, nframe, fwidth, fheight, ffpsnum, ffpsden
 
-def set_resuming_params(enc_file: Path, zones_file: Path, state: str) -> tuple[str, int, Path, int, int, int, int]:
+def set_resuming_params(enc_file: Path, zones_file: Path, state: str) -> tuple[int, Path, int, int, int, int]:
     """
     Determines where to resume encoding by trimming the current encode at the last full GOP,
-    summing previous trimmed chunks, creating offset zones file, and returning the skip/start options.
+    summing previous trimmed chunks, creating offset zones file, and returning the skip offset.
 
-    :param enc_file: path to fast pass encode
+    :param enc_file: path to encode IVF
     :type enc_file: Path
     :param zones_file: path to original zones file
     :type zones_file: Path
-    :param state: 
+    :param state: pass name ("fast" or "final")
     :type state: str
 
-    :return: skip options, start options, offset zones file path, resolution and framerate
-    :rtype: tuple[str, int, Path, int, int, int, int]
+    :return: skip offset, offset zones file path, width, height, fps num, fps den
+    :rtype: tuple[int, Path, int, int, int, int]
     """
     if not enc_file.exists():
-        return "", "", zones_file, "", "", "", ""
+        return 0, zones_file, 0, 0, 0, 0
 
-    _, _, nframe_enc, _, _, _, _ = get_file_info(enc_file, "len")
-    _, _, nframe_src, _, _, ffpsnum, ffpsden = get_file_info(src_file, "src")
+    ranges, _, nframe_enc, fwidth, fheight, ffpsnum, ffpsden = parse_ivf_info(enc_file)
+    try:
+        nframe_src = len(core.ffms2.Source(source=str(src_file), cachefile=str(cache_file)))
+    except Exception:
+        console.print("[red]Cannot retrieve source frame count. Check your FFMS2 installation.")
+        raise SystemExit(1)
+
+    total_prev = get_total_previous_frames(enc_file)
+    total_enc = total_prev + nframe_enc
 
     if verbose:
-        console.print(f"Source: {nframe_src} frames\nEncode: {nframe_enc} frames")
+        console.print(f"Source: {nframe_src} frames\nEncode: {total_enc} frames")
 
-    if nframe_enc > nframe_src:
+    if total_enc > nframe_src:
         console.print(f"[red]Something wrong occurred with resume, report the issue and try re-running the {state} pass from scratch as a temporary workaround...")
         raise SystemExit(1)
-    elif nframe_enc == nframe_src:
+    elif total_enc == nframe_src:
         print(f"Nothing to resume in the {state} pass. Continuing...")
         if state == "final":
             print('Stage 4 complete!')
             console.print("\n[bold]Auto-boost complete!")
             raise SystemExit(0)
-        return "", "", zones_file, "", "", "", ""
+        return 0, zones_file, 0, 0, 0, 0
 
-    total_prev = get_total_previous_frames(enc_file)
-
-    ranges, _, _, fwidth, fheight, _, _ = get_file_info(enc_file, "")
-    last_gop_start = ranges[-1]
-
-    if len(ranges) == 1:
+    if len(ranges) <= 1:
         print(f"Not enough frames to resume in the {state} pass. Restarting...")
         os.remove(enc_file)
-        return "", "", zones_file, "", "", "", ""
+        return 0, zones_file, 0, 0, 0, 0
 
+    last_gop_start = ranges[-1]
     resume_file = get_next_filename(enc_file)
     trim_ivf_from_last_keyframe(enc_file, resume_file, last_gop_start)
 
@@ -625,9 +597,9 @@ def set_resuming_params(enc_file: Path, zones_file: Path, state: str) -> tuple[s
         offset_zones_path = get_next_filename(zones_file)
         create_offset_zones_file(zones_file, offset_zones_path, total_resume_point)
 
-    return f"--skip {total_resume_point}", total_resume_point, offset_zones_path, fwidth, fheight, ffpsnum, ffpsden
+    return total_resume_point, offset_zones_path, fwidth, fheight, ffpsnum, ffpsden
 
-def track_progress(vspipe_resume_value: int, svt_cmd: list[str], enc_pass: str):
+def track_progress(resume_offset: int, svt_cmd: list[str], enc_pass: str) -> None:
     is_fast = " " if enc_pass == "fast" else ""
 
     with Progress(
@@ -641,65 +613,86 @@ def track_progress(vspipe_resume_value: int, svt_cmd: list[str], enc_pass: str):
         console=console
     ) as progress:
 
-        task = progress.add_task("[yellow]Initializing            " if ssimu2 == "" else "[yellow]Initializing                  ", total=None)
+        task = progress.add_task("[yellow]Initializing            ", total=None)
+        svt_proc = None
 
         try:
-            vpy_vars = {}
-            exec(open(vpy_file).read(), globals(), vpy_vars)
-            clip_og = clip = vpy_vars["src"]
-            if vspipe_resume_value:
-                vspipe_resume_value_loc = int(vspipe_resume_value)
-                clip = vpy_vars["src"][vspipe_resume_value_loc:]
-            else:
-                vspipe_resume_value_loc = 0
-
             svt_proc = subprocess.Popen(
                 svt_cmd,
-                stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
 
-            progress.update(
-                task,
-                description=f"[green]Encoding {enc_pass} pass     {is_fast}" if ssimu2 == "" else f"[green]Encoding {enc_pass} pass           {is_fast}",
-                completed=vspipe_resume_value_loc,
-                total=clip_og.num_frames
-            )
+            buffer = ""
+            recent_lines: list[str] = []
+            total_frames: int | None = None
+            encoding_desc = f"[green]Encoding {enc_pass} pass     {is_fast}"
 
-            def prog_func(current_frame, total_frames):
-                progress.update(task, completed=vspipe_resume_value_loc+current_frame)
+            while True:
+                chunk = os.read(svt_proc.stderr.fileno(), 256)
+                if not chunk:
+                    break
+                buffer += chunk.decode("utf-8", errors="replace")
+                parts = re.split(r"[\r\n]+", buffer)
+                buffer = parts.pop()
 
-            clip.output(svt_proc.stdin, y4m=True, progress_update=prog_func)
+                for line in parts:
+                    line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+                    if not line:
+                        continue
 
-            progress.update(
-                task,
-                description=f"[green]Finalizing {enc_pass} pass   {is_fast}" if ssimu2 == "" else f"[green]Finalizing {enc_pass} pass         {is_fast}",
-                completed=vspipe_resume_value_loc + progress.tasks[task].total - 1
-            )
+                    if total_frames is None:
+                        src_match = re.search(r"Initialized video source - \d+x\d+,\s*(\d+)\s*frames", line)
+                        if src_match:
+                            total_frames = int(src_match.group(1))
+                            progress.update(task, description=encoding_desc, completed=resume_offset, total=total_frames)
 
-            svt_proc.communicate()
+                    enc_match = re.search(r"Encoding:\s+(\d+)/(\d+)\s+Frames", line)
+                    if enc_match:
+                        current = int(enc_match.group(1))
+                        svt_total = int(enc_match.group(2))
+                        if total_frames is None:
+                            total_frames = resume_offset + svt_total
+                            progress.update(task, description=encoding_desc, total=total_frames)
+                        progress.update(task, completed=resume_offset + current)
+                    else:
+                        enc_no_total = re.search(r"Encoding:\s+(\d+)\s+Frames", line)
+                        if enc_no_total:
+                            if progress.tasks[task].description != encoding_desc:
+                                progress.update(task, description=encoding_desc)
+                            progress.update(task, completed=resume_offset + int(enc_no_total.group(1)))
+                        elif not line.startswith("Encoding"):
+                            recent_lines.append(line)
+                            if len(recent_lines) > 20:
+                                recent_lines.pop(0)
+
+            svt_proc.wait()
 
             if svt_proc.returncode != 0:
                 progress.stop()
+                err_detail = "\n".join(recent_lines)
                 console.print(f"[red]The {enc_pass} pass encountered an error:[/red] SVT-AV1 exited with code {svt_proc.returncode}")
+                if err_detail:
+                    console.print(err_detail)
                 raise SystemExit(1)
 
-            progress.update(
-                task,
-                description=f"[cyan]Completed {enc_pass} pass    {is_fast}" if ssimu2 == "" else f"[cyan]Completed {enc_pass} pass          {is_fast}",
-                completed=vspipe_resume_value_loc + progress.tasks[task].total
-            )
+            final_total = total_frames or (progress.tasks[task].completed or 0)
+            done_kwargs = {"description": f"[cyan]Completed {enc_pass} pass    {is_fast}"}
+            if progress.tasks[task].total != final_total:
+                done_kwargs["total"] = final_total
+            if progress.tasks[task].completed != final_total:
+                done_kwargs["completed"] = final_total
+            progress.update(task, **done_kwargs)
 
         except KeyboardInterrupt:
             progress.stop()
             console.print("\n[yellow]Interrupted by user (Ctrl+C). Stopping...[/yellow]")
-            svt_proc.terminate()
+            if svt_proc is not None:
+                svt_proc.terminate()
+                svt_proc.wait()
             raise SystemExit(1)
-        except subprocess.CalledProcessError as e:
-            progress.stop()
-            console.print(f"[red]The {enc_pass} pass encountered an error:[/red]\n{e}")
-            raise SystemExit(1)
+        except SystemExit:
+            raise
         except Exception as e:
             progress.stop()
             console.print(f"[red]The {enc_pass} pass encountered an error:[/red]\n{e}")
@@ -709,8 +702,10 @@ def fast_pass() -> None:
     """
     Quick fast pass to gather scene complexity information.
     """
-    encoder_params = f''
-    if not isinstance(fast_speed, int):
+    encoder_params = ''
+    if fast_speed is None:
+        encoder_params += '--preset 10 '
+    elif not isinstance(fast_speed, int):
         encoder_params += f'--speed {fast_speed} '
     if not isinstance(quality, (int, float)):
         encoder_params += f'--quality {quality} '
@@ -718,45 +713,28 @@ def fast_pass() -> None:
         encoder_params += f'{fast_params}'
 
     if verbose:
-        console.print(f'Fast params: "{encoder_params}"')
+        console.print(f'Fast params: "{encoder_params.strip()}"')
 
     encoder_params_list = encoder_params.split()
 
-    svt_resume_list = ""
-    vspipe_resume_value = ""
+    resume_offset = 0
+    svt_resume_list: list[str] = []
+    fwidth = fheight = ffpsnum = ffpsden = 0
     if resume:
-        svt_resume_string, vspipe_resume_value, _, fwidth, fheight, ffpsnum, ffpsden = set_resuming_params(fast_output_file, "", "fast")
-        svt_resume_list = svt_resume_string.split()
+        resume_offset, _, fwidth, fheight, ffpsnum, ffpsden = set_resuming_params(fast_output_file, zones_file, "fast")
+        if resume_offset > 0:
+            svt_resume_list = ['--skip', str(resume_offset)]
 
-    if file_ext in [".y4m", ".yuv"]:
+    fast_svt_cmd = [
+        svt_bin,
+        '-i', str(src_file),
+        *svt_resume_list,
+        '--progress', '2',
+        *encoder_params_list,
+        '-b', str(fast_output_file),
+    ]
 
-        fast_pass_command_y4m = [
-            'SvtAv1EncApp',
-            '-i', src_file,
-            *svt_resume_list,
-            '--progress', '2',
-            *encoder_params_list,
-            '-b', fast_output_file
-        ]
-
-        try:
-            subprocess.run(fast_pass_command_y4m, text=True, check=True)
-
-        except subprocess.CalledProcessError as e:
-            console.print(f"[red]The fast pass encountered an error:\n{e}\nDid you make sure the source is 10-bit?")
-            raise SystemExit(1)
-
-    else:
-
-        fast_svt_cmd = [
-            'SvtAv1EncApp',
-            '-i', '-',
-            '--progress', '0',
-            *encoder_params_list,
-            '-b', fast_output_file
-            ]
-
-        track_progress(vspipe_resume_value, fast_svt_cmd, "fast")
+    track_progress(resume_offset, fast_svt_cmd, "fast")
 
     resume_file = tmp_dir / f"{fast_output_file.stem}__1.ivf"
     if resume and resume_file.exists():
@@ -766,63 +744,44 @@ def final_pass() -> None:
     """
     Final encoding pass with proper zone offsetting for resume functionality.
     """
-    encoder_params = f''
+    encoder_params = ''
     if not isinstance(final_speed, int):
         encoder_params += f'--speed {final_speed} '
     if not isinstance(quality, (int, float)):
         encoder_params += f'--quality {quality} '
+    if auto_fgs:
+        encoder_params += '--film-grain -1 --fgs-seed -1 '
     if final_params:
         encoder_params += f'{final_params}'
 
     if verbose:
-        console.print(f'Final params: "{encoder_params}"')
+        console.print(f'Final params: "{encoder_params.strip()}"')
 
     encoder_params_list = encoder_params.split()
 
-    svt_resume_list = ""
-    vspipe_resume_value = ""
+    resume_offset = 0
+    svt_resume_list: list[str] = []
     active_zones_path = zones_file
+    fwidth = fheight = ffpsnum = ffpsden = 0
     if resume:
-        svt_resume_string, vspipe_resume_value, active_zones_path, fwidth, fheight, ffpsnum, ffpsden = set_resuming_params(tmp_final_output_file, zones_file, "final")
-        svt_resume_list = svt_resume_string.split()
+        resume_offset, active_zones_path, fwidth, fheight, ffpsnum, ffpsden = set_resuming_params(tmp_final_output_file, zones_file, "final")
+        if resume_offset > 0:
+            svt_resume_list = ['--skip', str(resume_offset)]
 
-    if file_ext in [".y4m", ".yuv"]:
+    final_svt_cmd = [
+        svt_bin,
+        '-i', str(src_file),
+        *svt_resume_list,
+        '--progress', '2',
+        *encoder_params_list,
+    ]
 
-        final_pass_command_y4m = [
-            'SvtAv1EncApp',
-            '-i', src_file,
-            *svt_resume_list,
-            '--progress', '2',
-            *encoder_params_list
-        ]
+    if not no_boosting:
+        final_svt_cmd.extend(['--config', str(active_zones_path)])
 
-        if not no_boosting:
-            final_pass_command_y4m.extend(['--config', str(active_zones_path)])
+    final_svt_cmd.extend(['-b', str(tmp_final_output_file)])
 
-        final_pass_command_y4m.extend(['-b', tmp_final_output_file])
-
-        try:
-            subprocess.run(final_pass_command_y4m, text=True, check=True)
-
-        except subprocess.CalledProcessError as e:
-            console.print(f"[red]The final pass encountered an error:\n{e}\nDid you make sure the source is 10-bit?")
-            raise SystemExit(1)
-
-    else:
-
-        final_svt_cmd = [
-            'SvtAv1EncApp',
-            '-i', '-',
-            '--progress', '0',
-            *encoder_params_list
-            ]
-
-        if not no_boosting:
-            final_svt_cmd.extend(['--config', str(active_zones_path)])
-
-        final_svt_cmd.extend(['-b', tmp_final_output_file])
-
-        track_progress(vspipe_resume_value, final_svt_cmd, "final")
+    track_progress(resume_offset, final_svt_cmd, "final")
 
     resume_file = tmp_dir / f"{tmp_final_output_file.stem}__1.ivf"
     if resume and resume_file.exists():
@@ -830,80 +789,39 @@ def final_pass() -> None:
 
 def calculate_metric() -> None:
     """
-    Calculate SSIMULACRA2 or XPSNR metrics score.
+    Calculate XPSNR metrics score.
     """
     try:
-        source_clip = core.ffms2.Source(source=src_file, cachefile=f"{cache_file}")
-    except:
+        source_clip = core.ffms2.Source(source=str(src_file), cachefile=str(cache_file))
+    except Exception:
         console.print("[red]Error indexing source file. Is it corrupted?")
         raise SystemExit(1)
     try:
-        encoded_clip = core.ffms2.Source(source=fast_output_file, cache=False)
-    except:
+        encoded_clip = core.ffms2.Source(source=str(fast_output_file), cache=False)
+    except Exception:
         console.print("[red]Error indexing fast pass file. Did you run stage 1?")
         raise SystemExit(1)
 
-    if len(source_clip) != len(encoded_clip):
+    n_frames = len(source_clip)
+    if n_frames != len(encoded_clip):
         console.print("[red]Source frame count and encode frame count are different. Did you successfully run stage 1?")
         raise SystemExit(1)
 
     if verbose:
-        console.print(f"Source: {len(source_clip)} frames\nEncode: {len(encoded_clip)} frames")
+        console.print(f"Source: {n_frames} frames\nEncode: {len(encoded_clip)} frames")
 
-    skip = 3
-    if skip > 1:
-        cut_source_clip = source_clip[::skip]
-        cut_encoded_clip = encoded_clip[::skip]
-    else:
-        cut_source_clip = source_clip
-        cut_encoded_clip = encoded_clip
+    try:
+        result = core.vszip.XPSNR(source_clip, encoded_clip, temporal=False, verbose=False)
+    except Exception:
+        console.print("[red]vs-zip not found. Check your installation.")
+        raise SystemExit(1)
 
-    global ssimu2
-    if ssimu2 == "":
-        try:
-            result = core.vszip.XPSNR(cut_source_clip, cut_encoded_clip, temporal=False, verbose=False)
-        except:
-            console.print(f"[red]vs-zip not found. Check your installation.")
-            raise SystemExit(1)
-    elif ssimu2 == "gpu":
-        try:
-            result = core.vship.SSIMULACRA2(cut_source_clip, cut_encoded_clip, numStream = 2)
-        except:
-            console.print(f"[red]Vship not found. Check your installation.")
-            raise SystemExit(1)
-    elif ssimu2 == "cpu":
-        try:
-            result = core.vszip.SSIMULACRA2(cut_source_clip, cut_encoded_clip)
-        except:
-            console.print(f"[red]vs-zip not found. Check your installation.")
-            raise SystemExit(1)
-    else:
-        try:
-            result = core.vship.SSIMULACRA2(cut_source_clip, cut_encoded_clip, numStream = 2)
-            ssimu2 = "gpu"
-        except:
-            console.print(f"[yellow]Vship not found or available, defaulting to vs-zip.")
-            try:
-                result = core.vszip.SSIMULACRA2(cut_source_clip, cut_encoded_clip)
-                ssimu2 = "cpu"
-            except:
-                console.print(f"[red]vs-zip not found either. Check your installation.")
-                raise SystemExit(1)
-
-    if ssimu2 == "":
-        score_list = [[None] * cut_source_clip.num_frames for _ in range(3)]
-    else:
-        score_list = [None] * result.num_frames
+    score_list = [[None] * n_frames for _ in range(3)]
 
     def get_xpsnrprops(n: int, f: vs.VideoFrame) -> None:
         for i, plane in enumerate(["Y", "U", "V"]):
-            if str(f.props.get(f"XPSNR_{plane}")) == "inf":
-                score_list[i][n] = "100.0"
-            else:
-                score_list[i][n] = float(f.props.get(f"XPSNR_{plane}"))
-
-    def get_ssimu2props(n: int, f: vs.VideoFrame) -> None:
-        score_list[n] = float(f.props.get('_SSIMULACRA2')) if ssimu2 == "gpu" else float(f.props.get('SSIMULACRA2'))
+            val = float(f.props.get(f"XPSNR_{plane}"))
+            score_list[i][n] = 100.0 if isinf(val) else val
 
     with Progress(
             SpinnerColumn(),
@@ -916,181 +834,115 @@ def calculate_metric() -> None:
             console=console
         ) as progress:
 
-        task = progress.add_task("[green]Calculating XPSNR scores" if ssimu2 == "" else "[green]Calculating SSIMULACRA2 scores", total=cut_source_clip.num_frames*skip)
+        task = progress.add_task("[green]Calculating XPSNR scores", total=n_frames)
 
         def progress_func(n: int, num_frames: int) -> None:
-            progress.update(task, advance=skip)
+            progress.update(task, completed=n)
 
         clip_async_render(
             result,
             outfile=None,
             progress=progress_func,
-            callback=get_xpsnrprops if ssimu2 == "" else get_ssimu2props
+            callback=get_xpsnrprops
         )
 
-        progress.update(task, description="[cyan]Calculated XPSNR scores " if ssimu2 == "" else "[cyan]Calculated SSIMULACRA2 scores ", completed=cut_source_clip.num_frames*skip)
+        progress.update(task, description="[cyan]Calculated XPSNR scores ", completed=n_frames)
 
-    if 'source_clip' in locals() and 'encoded_clip' in locals():
-        del source_clip
-        del encoded_clip
-        gc.collect()
+    del source_clip, encoded_clip
+    gc.collect()
 
-    skip_offset = 0
-    if ssimu2 == "":
-        with open(xpsnr_log_file, "w") as file:
-            for index in range(len(score_list[0])):
-                for i in range(skip):
-                    file.write(f"{index+skip_offset+i}: {score_list[0][index]} {score_list[1][index]} {score_list[2][index]}\n")
-                skip_offset += skip - 1
-    else:
-        with open(ssimu2_log_file, "w") as file:
-            for index, score in enumerate(score_list):
-                for i in range(skip):
-                    file.write(f"{index+skip_offset+i}: {score}\n")
-                skip_offset += skip - 1
+    with open(xpsnr_log_file, "w") as file:
+        for index in range(n_frames):
+            file.write(f"{index}: {score_list[0][index]} {score_list[1][index]} {score_list[2][index]}\n")
 
-def metrics_aggregation(score_list: list[float]) -> tuple[float, float]:
+def calculate_zones(ranges: list[int], hr: bool, nframe: int) -> None:
     """
-    Takes a list of metrics scores and aggregatates them into the desired formats.
-
-    :param score_list: list of metrics scores
-    :type score_list: list[float]
-
-    :return: average and 15th percentile scores
-    :rtype: tuple[float, float]
-    """
-    filtered_score_list = [score if score >= 0 else 0.0 for score in score_list]
-    sorted_score_list = sorted(filtered_score_list)
-    average = sum(filtered_score_list)/len(filtered_score_list)
-    percentile_15 = quantiles(sorted_score_list, n=100)[14]
-    min_score = sorted_score_list[0]
-    return (average, percentile_15, min_score)
-
-def calculate_zones(ranges: list[float], hr: bool, nframe: int) -> None:
-    """
-    Retrieves SSIMULACRA2 or XPSNR scores, runs metrics aggregation and make CRF adjustement decisions.
+    Retrieves XPSNR scores, runs metrics aggregation and makes CRF adjustment decisions.
 
     :param ranges: scene changes list
-    :type ranges: list
+    :type ranges: list[int]
     :param hr: switch for high resolution sources
     :type hr: bool
     :param nframe: source frame amount
     :type nframe: int
-
-    :return: string containing zones information
-    :rtype: str
     """
-    metric_scores: list[int] = []
+    metric_scores: list[float] = []
 
-    if not xpsnr_log_file.exists() and ssimu2 == "":
-        console.print("[red]Cannot find the metrics file. Did you run the previous stages?")
-        raise SystemExit(1)
-    elif not ssimu2_log_file.exists() and ssimu2 != "":
+    if not xpsnr_log_file.exists():
         console.print("[red]Cannot find the metrics file. Did you run the previous stages?")
         raise SystemExit(1)
 
-    if ssimu2 == "":
-        with open(xpsnr_log_file, "r") as file:
-            for line in file:
-                match = re.search(r"([0-9]+): ([0-9]+\.[0-9]+) ([0-9]+\.[0-9]+) ([0-9]+\.[0-9]+)", line)
-                if match:
-                    score_y = float(match.group(2))
-                    score_u = float(match.group(3))
-                    score_v = float(match.group(4))
+    with open(xpsnr_log_file, "r") as file:
+        for line in file:
+            match = re.search(r"(\d+):\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)", line)
+            if match:
+                score_y = min(float(match.group(2)), 60.0)
+                score_u = min(float(match.group(3)), 60.0)
+                score_v = min(float(match.group(4)), 60.0)
 
-                    maxval: int = 255
-                    xpsnr_mse_y: float = (maxval**2) / (10 ** (score_y / 10)) # PSNR to MSE
-                    xpsnr_mse_u: float = (maxval**2) / (10 ** (score_u / 10)) # PSNR to MSE
-                    xpsnr_mse_v: float = (maxval**2) / (10 ** (score_v / 10)) # PSNR to MSE
-                    w_xpsnr_mse: float = ((4.0 * xpsnr_mse_y) + xpsnr_mse_u + xpsnr_mse_v) / 6.0
-                    score_weighted = 10.0 * log10((maxval**2) / w_xpsnr_mse)
+                w_xpsnr_mse = (4.0 * 10.0 ** (-score_y / 10.0) + 10.0 ** (-score_u / 10.0) + 10.0 ** (-score_v / 10.0)) / 6.0
+                score_weighted = -10.0 * log10(w_xpsnr_mse)
+                metric_scores.append(score_weighted)
+            else:
+                console.print("[red]Unexpected error with metric log file.\nTry re-running stage 2. Exiting.")
+                raise SystemExit(1)
 
-                    metric_scores.append(score_weighted)
-                else:
-                    console.print("[red]Unexpected error with metric log file.\nTry re-running stage 2. Exiting.")
-                    raise SystemExit(1)
-    else:
-        with open(ssimu2_log_file, "r") as file:
-            for line in file:
-                match = re.search(r"([0-9]+): (-?[0-9]+\.[0-9]+)", line)
-                if match:
-                    score = float(match.group(2))
-                    metric_scores.append(score)
-                else:
-                    console.print("[red]Unexpected error with metric log file.\nTry re-running stage 2. Exiting.")
-                    raise SystemExit(1)
+    if len(metric_scores) < nframe:
+        console.print("[red]Metric log has fewer frames than the encode. Try re-running stage 2. Exiting.")
+        raise SystemExit(1)
 
-    metric_total_scores = []
-    metric_percentile_15_total = []
-    metric_min_total = []
-
+    scene_scores: list[float] = []
     for index in range(len(ranges)):
-        metric_chunk_scores = []
-        if index == len(ranges)-1:
-            metric_frames = nframe - ranges[index]
-        else:
-            metric_frames = ranges[index+1] - ranges[index]
-        for scene_index in range(metric_frames):
-            metric_score = metric_scores[ranges[index]+scene_index]
-            metric_chunk_scores.append(metric_score)
-            metric_total_scores.append(metric_score)
-        (metric_average, metric_percentile_15, metric_min) = metrics_aggregation(metric_chunk_scores)
-        metric_percentile_15_total.append(metric_percentile_15)
-        metric_min_total.append(metric_min)
-    (metric_average, metric_percentile_15, metric_min) = metrics_aggregation(metric_total_scores)
+        end_range = nframe if index == len(ranges) - 1 else ranges[index + 1]
+        chunk_scores = metric_scores[ranges[index]:end_range]
+        scene_scores.append(median(chunk_scores))
+
+    global_ref = median(metric_scores[:nframe])
 
     if verbose:
-        index_min = min(range(len(metric_scores)), key=metric_scores.__getitem__)
-        metric = "XPSNR" if ssimu2 == "" else "SSIMULACRA2"
-        console.print(f'{metric}:\n'
-                      f'Mean score: {metric_average:.4f}\n'
-                      f'15th percentile: {metric_percentile_15:.4f}\n'
+        index_min = min(range(nframe), key=metric_scores.__getitem__)
+        console.print(f'XPSNR:\n'
+                      f'Median score: {global_ref:.4f}\n'
                       f'Worst scoring frame: {index_min} ({metric_scores[index_min]:.4f})')
 
     match quality:
+        case "lower":
+            crf = 45 if hr else 40
         case "low":
             crf = 40 if hr else 35
         case "medium":
             crf = 35 if hr else 30
         case "high":
             crf = 30 if hr else 25
+        case "higher":
+            crf = 25 if hr else 20
         case _:
             crf = quality
 
+    limit = 10.0 if unshackle else (8.0 if aggressive else 5.0)
+    multiplier = 5.0 if aggressive else 4.0
+
     with open(zones_file, "w") as file:
         for index in range(len(ranges)):
-            
-            # Calculate CRF adjustment using aggressive or normal multiplier
-            multiplier = 40 if aggressive else 20
-            adjustment = ceil((1.0 - (metric_percentile_15_total[index] / metric_average)) * multiplier * 4) / 4
-            new_crf = crf - adjustment
+            end_range = nframe if index == len(ranges) - 1 else ranges[index + 1]
+            scene_score = scene_scores[index]
 
-            # Apply sane limits
-            limit = 10 if unshackle else 5
-            if adjustment < - limit: # Positive deviation (increasing CRF)
-                new_crf = crf + limit
-            elif adjustment > limit: # Negative deviation (decreasing CRF)
-                new_crf = crf - limit
-
-            if index == len(ranges)-1:
-                end_range = nframe
-            else:
-                end_range = ranges[index+1]
+            raw_adjustment = (global_ref - scene_score) * multiplier
+            adjustment = max(-limit, min(limit, raw_adjustment))
+            adjustment = round(adjustment * 4.0) / 4.0
+            new_crf = max(1.0, min(70.0, crf - adjustment))
 
             if verbose:
-                console.print(f'Chunk: [{ranges[index]}:{end_range}] / 15th percentile: {metric_percentile_15_total[index]:.4f} / CRF adjustment: {-adjustment} / Final CRF: {new_crf}')
+                console.print(f'Chunk: [{ranges[index]}:{end_range}] / Score: {scene_score:.4f} / CRF adjustment: {-adjustment:+.2f} / Final CRF: {new_crf}')
 
             if index == 0:
                 file.write(f"Zones : {ranges[index]},{end_range-1},{new_crf};")
             else:
                 file.write(f"{ranges[index]},{end_range-1},{new_crf};")
-    
+
     console.print("[cyan]Successfully computed zones.")
 
 console.print("[bold]Auto-boost start!\n")
-
-if no_boosting:
-    stage = 4
 
 match stage:
     case 0:
@@ -1110,7 +962,7 @@ match stage:
             print('Stage 2 complete!')
         if stage_resume < 4:
             try:
-                ranges, hr, nframe, _, _, _, _ = get_file_info(fast_output_file, "")
+                ranges, hr, nframe, _, _, _, _ = parse_ivf_info(fast_output_file)
                 calculate_zones(ranges, hr, nframe)
             except KeyboardInterrupt:
                 console.print("\n[yellow]Interrupted by user (Ctrl+C). Stopping...[/yellow]")
@@ -1140,7 +992,7 @@ match stage:
         print('Stage 2 complete!')
     case 3:
         try:
-            ranges, hr, nframe, _, _, _, _ = get_file_info(fast_output_file, "")
+            ranges, hr, nframe, _, _, _, _ = parse_ivf_info(fast_output_file)
             calculate_zones(ranges, hr, nframe)
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted by user (Ctrl+C). Stopping...[/yellow]")
